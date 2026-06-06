@@ -30,6 +30,25 @@ os.environ["USERPROFILE"] = model_dir
 
 CONFIG_FILE = "ocr_config.json"
 
+OCR_STATUS_DIRECT = "原始识别"
+OCR_STATUS_RETRY = "二次识别"
+OCR_STATUS_FILLED = "补值"
+OCR_STATUS_FAILED = "失败"
+
+DIGIT_CROP_REGIONS = [
+    ("数字区域-宽", (0.20, 0.20, 0.95, 0.72)),
+    ("数字区域-中", (0.25, 0.22, 0.95, 0.65)),
+    ("数字区域-紧", (0.30, 0.25, 0.92, 0.60)),
+]
+
+RETRY_PREPROCESS_METHODS = [
+    "original",
+    "enhanced",
+    "lcd_sharp",
+    "lcd_binary",
+    "lcd_dark",
+]
+
 
 # --- 辅助函数 ---
 
@@ -53,6 +72,41 @@ def save_config(config):
         print(f"保存配置文件失败: {e}")
 
 
+def make_result(result, methods=None, best_method="", status=OCR_STATUS_DIRECT, note="", score=0.0):
+    return {
+        "result": str(result),
+        "methods": methods or [],
+        "best_method": best_method,
+        "status": status,
+        "note": note,
+        "score": score
+    }
+
+
+def get_result_value(value):
+    if isinstance(value, dict):
+        return str(value.get("result", "0"))
+    return str(value)
+
+
+def get_result_status(value):
+    if isinstance(value, dict):
+        return value.get("status", OCR_STATUS_DIRECT)
+    return OCR_STATUS_DIRECT
+
+
+def get_result_note(value):
+    if isinstance(value, dict):
+        return value.get("note", "")
+    return ""
+
+
+def get_result_best_method(value):
+    if isinstance(value, dict):
+        return value.get("best_method", "")
+    return ""
+
+
 def read_image_cv2(path):
     """解决 Windows 下 opencv 不支持中文路径的问题"""
     try:
@@ -68,9 +122,18 @@ def save_results_to_txt(results):
         timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
         filename = f"{timestamp}_results.txt"
         with open(filename, 'w', encoding='utf-8', errors='ignore') as f:
-            for image_file, numbers in results.items():
+            for image_file, info in results.items():
                 f.write(f"{image_file}:\n")
-                f.write(f"{numbers}\n")
+                f.write(f"{get_result_value(info)}\n")
+                status = get_result_status(info)
+                note = get_result_note(info)
+                best_method = get_result_best_method(info)
+                if status != OCR_STATUS_DIRECT:
+                    f.write(f"标记: {status}\n")
+                if best_method:
+                    f.write(f"最佳方法: {best_method}\n")
+                if note:
+                    f.write(f"说明: {note}\n")
                 f.write("\n")
         return filename
     except Exception as e:
@@ -83,12 +146,19 @@ def save_results_to_excel(results):
         timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
         filename = f"{timestamp}_results.xlsx"
         data = []
-        for img_name, value in results.items():
+        for img_name, info in results.items():
+            value = get_result_value(info)
             try:
                 num_val = float(value)
             except:
                 num_val = value
-            data.append({"图片名称": img_name, "识别结果": num_val})
+            data.append({
+                "图片名称": img_name,
+                "识别结果": num_val,
+                "标记": get_result_status(info),
+                "最佳方法": get_result_best_method(info),
+                "说明": get_result_note(info)
+            })
         df = pd.DataFrame(data)
         df.to_excel(filename, index=False)
         return filename
@@ -187,7 +257,49 @@ def preprocess_image_memory(img_array, method='enhanced'):
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         processed = clahe.apply(gray)
 
+    elif method == 'lcd_sharp':
+        blur = cv2.GaussianBlur(gray, (0, 0), 1.0)
+        processed = cv2.addWeighted(gray, 1.8, blur, -0.8, 0)
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        processed = clahe.apply(processed)
+
+    elif method == 'lcd_binary':
+        blur = cv2.GaussianBlur(gray, (3, 3), 0)
+        processed = cv2.adaptiveThreshold(
+            blur, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY, 31, 5
+        )
+
+    elif method == 'lcd_dark':
+        clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+        boosted = clahe.apply(gray)
+        _, mask = cv2.threshold(boosted, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        kernel_v = np.ones((2, 1), np.uint8)
+        mask = cv2.dilate(mask, kernel_v, iterations=1)
+        processed = cv2.bitwise_not(mask)
+
     return cv2.cvtColor(processed, cv2.COLOR_GRAY2BGR)
+
+
+def crop_image_region(img_array, region):
+    """按比例裁剪仪表数字显示区域，避免品牌、单位、条形刻度干扰 OCR。"""
+    height, width = img_array.shape[:2]
+    left, top, right, bottom = region
+    x1 = max(0, min(width - 1, int(width * left)))
+    y1 = max(0, min(height - 1, int(height * top)))
+    x2 = max(x1 + 1, min(width, int(width * right)))
+    y2 = max(y1 + 1, min(height, int(height * bottom)))
+    return img_array[y1:y2, x1:x2]
+
+
+def score_ocr_candidate(text, score):
+    final_score = score
+    if '.' in text:
+        final_score += 100
+        final_score += len(text) * 10
+    else:
+        final_score += len(text) * 0.5
+    return final_score
 
 
 def extract_numbers(text):
@@ -277,7 +389,7 @@ def ocr_image_with_stats(image_path, ocr, use_preprocessing=True):
     """主识别函数：并在内存中尝试多种方法，选取置信度最高的"""
     original_img = read_image_cv2(image_path)
     if original_img is None:
-        return {"result": "0", "methods": [], "best_method": "error"}
+        return make_result("0", methods=[], best_method="error", status=OCR_STATUS_FAILED, note="图片读取失败")
 
     methods_to_try = ['original']
     if use_preprocessing:
@@ -298,38 +410,133 @@ def ocr_image_with_stats(image_path, ocr, use_preprocessing=True):
             text, score = ocr_execute_memory(processed_img, ocr)
 
             if text:
-                final_score = score
-                # 【评分逻辑】优先选择带小数点的，优先选择更长的
-                if '.' in text:
-                    final_score += 100
-                    final_score += len(text) * 10
-                else:
-                    final_score += len(text) * 0.5
-
                 candidates.append({
                     "method": method,
                     "text": text,
-                    "score": final_score
+                    "score": score_ocr_candidate(text, score)
                 })
         except Exception:
             continue
 
-    if not candidates:
-        return {
-            "result": "0",
-            "methods": used_methods,
-            "best_method": "failed"
-        }
+    if candidates:
+        # 按分数从高到低排序
+        candidates.sort(key=lambda x: x["score"], reverse=True)
+        best = candidates[0]
+        return make_result(
+            best["text"],
+            methods=used_methods,
+            best_method=best["method"],
+            status=OCR_STATUS_DIRECT,
+            score=best["score"]
+        )
 
-    # 按分数从高到低排序
-    candidates.sort(key=lambda x: x["score"], reverse=True)
-    best = candidates[0]
+    retry_candidates = []
+    for region_name, region in DIGIT_CROP_REGIONS:
+        cropped_img = crop_image_region(original_img, region)
+        for method in RETRY_PREPROCESS_METHODS:
+            try:
+                if method == 'original':
+                    processed_img = cropped_img
+                else:
+                    processed_img = preprocess_image_memory(cropped_img, method)
 
-    return {
-        "result": best["text"],
-        "methods": used_methods,
-        "best_method": best["method"]
-    }
+                retry_method = f"{region_name}+{method}"
+                used_methods.append(retry_method)
+                text, score = ocr_execute_memory(processed_img, ocr)
+                if text:
+                    retry_candidates.append({
+                        "method": retry_method,
+                        "text": text,
+                        "score": score_ocr_candidate(text, score)
+                    })
+            except Exception:
+                continue
+
+    if retry_candidates:
+        retry_candidates.sort(key=lambda x: x["score"], reverse=True)
+        best = retry_candidates[0]
+        return make_result(
+            best["text"],
+            methods=used_methods,
+            best_method=best["method"],
+            status=OCR_STATUS_RETRY,
+            note="原图识别失败后，通过裁剪数字区域二次识别恢复",
+            score=best["score"]
+        )
+
+    return make_result("0", methods=used_methods, best_method="failed", status=OCR_STATUS_FAILED)
+
+
+def parse_float_result(info):
+    try:
+        value = get_result_value(info)
+        if value == "0":
+            return None
+        return float(value)
+    except:
+        return None
+
+
+def decimal_places(value_text):
+    value_text = str(value_text)
+    if "." not in value_text:
+        return 0
+    return len(value_text.split(".", 1)[1])
+
+
+def apply_interpolation_fill(results, ordered_files):
+    """对连续失败段做线性补值，并保留“补值”标记，便于 Excel 复核。"""
+    filled_count = 0
+    index = 0
+    total = len(ordered_files)
+
+    while index < total:
+        image_file = ordered_files[index]
+        if image_file not in results or get_result_value(results[image_file]) != "0":
+            index += 1
+            continue
+
+        block_start = index
+        while index < total and ordered_files[index] in results and get_result_value(results[ordered_files[index]]) == "0":
+            index += 1
+        block_end = index - 1
+
+        prev_index = block_start - 1
+        next_index = index
+        if prev_index < 0 or next_index >= total:
+            continue
+
+        prev_file = ordered_files[prev_index]
+        next_file = ordered_files[next_index]
+        prev_value = parse_float_result(results.get(prev_file))
+        next_value = parse_float_result(results.get(next_file))
+        if prev_value is None or next_value is None:
+            continue
+
+        block_size = block_end - block_start + 1
+        precision = max(
+            decimal_places(get_result_value(results[prev_file])),
+            decimal_places(get_result_value(results[next_file])),
+            3
+        )
+
+        for offset, fill_index in enumerate(range(block_start, block_end + 1), start=1):
+            ratio = offset / (block_size + 1)
+            filled_value = prev_value + (next_value - prev_value) * ratio
+            filled_text = f"{filled_value:.{precision}f}"
+            current_file = ordered_files[fill_index]
+            current_info = results.get(current_file, {})
+            current_methods = current_info.get("methods", []) if isinstance(current_info, dict) else []
+            results[current_file] = make_result(
+                filled_text,
+                methods=current_methods,
+                best_method="linear_interpolation",
+                status=OCR_STATUS_FILLED,
+                note=f"原图和二次识别均失败，按前后读数补值：{prev_file}={prev_value}，{next_file}={next_value}"
+            )
+            filled_count += 1
+
+    return filled_count
 
 
 # --- GUI 界面类 ---
@@ -435,8 +642,8 @@ class OCRGUI:
                 return
 
             img_folder = self.folder_path.get()
-            image_files = [f for f in os.listdir(img_folder)
-                           if f.endswith(('.jpg', '.jpeg', '.png', '.bmp'))]
+            image_files = sorted([f for f in os.listdir(img_folder)
+                                  if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp'))])
 
             if not image_files:
                 self.log_message("未找到图片文件！")
@@ -445,6 +652,7 @@ class OCRGUI:
 
             self.log_message(f"找到 {len(image_files)} 个图片文件")
             results = {}
+            processed_files = []
             total_files = len(image_files)
 
             for i, image_file in enumerate(image_files):
@@ -459,22 +667,32 @@ class OCRGUI:
 
                 try:
                     result_info = ocr_image_with_stats(image_path, self.ocr, use_preprocessing=True)
-                    numbers = result_info["result"]
-                    results[image_file] = numbers
+                    numbers = get_result_value(result_info)
+                    results[image_file] = result_info
+                    processed_files.append(image_file)
 
                     self.stats["total_images"] += 1
                     if numbers != "0":
                         self.stats["successful_recognitions"] += 1
 
-                    self.log_message(f"识别结果: {numbers}")
+                    status = get_result_status(result_info)
+                    if status == OCR_STATUS_RETRY:
+                        self.log_message(f"识别结果: {numbers} ({status})")
+                    else:
+                        self.log_message(f"识别结果: {numbers}")
                 except Exception as e:
                     self.log_message(f"处理失败: {str(e)}")
-                    results[image_file] = "0"
+                    results[image_file] = make_result("0", best_method="exception", status=OCR_STATUS_FAILED, note=str(e))
+                    processed_files.append(image_file)
                     self.stats["total_images"] += 1
 
                 self.progress_var.set(((i + 1) / total_files) * 100)
 
             if self.is_running and results:
+                filled_count = apply_interpolation_fill(results, processed_files)
+                if filled_count:
+                    self.log_message(f"已补值 {filled_count} 张失败图片，Excel 中标记为“{OCR_STATUS_FILLED}”")
+
                 txt_filename = save_results_to_txt(results)
                 self.log_message(f"已保存 TXT: {txt_filename}")
 
@@ -485,10 +703,13 @@ class OCRGUI:
                 self.log_message("所有结果保存完成！")
 
                 total_images = len(results)
-                successful_recognitions = sum(1 for numbers in results.values() if numbers != "0")
+                successful_recognitions = sum(1 for info in results.values() if get_result_value(info) != "0")
+                retry_count = sum(1 for info in results.values() if get_result_status(info) == OCR_STATUS_RETRY)
+                filled_count = sum(1 for info in results.values() if get_result_status(info) == OCR_STATUS_FILLED)
                 success_rate = (successful_recognitions / total_images * 100) if total_images > 0 else 0
                 self.log_message(
-                    f"识别统计: 共处理 {total_images} 张图片，成功识别 {successful_recognitions} 张，成功率 {success_rate:.1f}%")
+                    f"识别统计: 共处理 {total_images} 张图片，有效结果 {successful_recognitions} 张，"
+                    f"二次识别 {retry_count} 张，补值 {filled_count} 张，最终有效率 {success_rate:.1f}%")
 
                 self.config["last_folder"] = img_folder
                 save_config(self.config)
