@@ -49,6 +49,8 @@ RETRY_PREPROCESS_METHODS = [
     "lcd_dark",
 ]
 
+RESULT_TIME_STEP_MINUTES = 10
+
 
 # --- 辅助函数 ---
 
@@ -126,11 +128,11 @@ def get_output_folder(output_folder):
     return output_folder
 
 
-def save_results_to_txt(results, output_folder=None):
+def save_results_to_txt(results, output_folder=None, timestamp=None):
     """将识别结果保存到txt文件"""
     try:
         output_folder = get_output_folder(output_folder)
-        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        timestamp = timestamp or datetime.now().strftime("%Y%m%d%H%M%S")
         filename = os.path.join(output_folder, f"{timestamp}_results.txt")
         with open(filename, 'w', encoding='utf-8', errors='ignore') as f:
             for image_file, info in results.items():
@@ -151,31 +153,101 @@ def save_results_to_txt(results, output_folder=None):
         raise Exception(f"保存结果文件失败: {str(e)}")
 
 
-def save_results_to_excel(results, output_folder=None):
+def build_result_rows(results):
+    rows = []
+    for index, (img_name, info) in enumerate(results.items()):
+        value = get_result_value(info)
+        try:
+            num_val = float(value)
+        except:
+            num_val = value
+        rows.append({
+            "图片名称": img_name,
+            "时间(分钟)": index * RESULT_TIME_STEP_MINUTES,
+            "识别结果": num_val,
+            "标记": get_result_status(info),
+            "最佳方法": get_result_best_method(info),
+            "说明": get_result_note(info)
+        })
+    return rows
+
+
+def save_results_to_excel(results, output_folder=None, timestamp=None):
     """将识别结果保存为 Excel 文件"""
     try:
         output_folder = get_output_folder(output_folder)
-        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        timestamp = timestamp or datetime.now().strftime("%Y%m%d%H%M%S")
         filename = os.path.join(output_folder, f"{timestamp}_results.xlsx")
-        data = []
-        for img_name, info in results.items():
-            value = get_result_value(info)
-            try:
-                num_val = float(value)
-            except:
-                num_val = value
-            data.append({
-                "图片名称": img_name,
-                "识别结果": num_val,
-                "标记": get_result_status(info),
-                "最佳方法": get_result_best_method(info),
-                "说明": get_result_note(info)
-            })
-        df = pd.DataFrame(data)
+        df = pd.DataFrame(build_result_rows(results))
         df.to_excel(filename, index=False)
         return filename
     except Exception as e:
         print(f"保存 Excel 失败: {str(e)}")
+        return None
+
+
+def get_chart_value(info):
+    if get_result_status(info) == OCR_STATUS_FAILED:
+        return np.nan
+    try:
+        return float(get_result_value(info))
+    except:
+        return np.nan
+
+
+def save_results_chart(results, output_folder=None, timestamp=None):
+    """按图片顺序生成识别数值随时间变化的折线图。"""
+    try:
+        output_folder = get_output_folder(output_folder)
+        timestamp = timestamp or datetime.now().strftime("%Y%m%d%H%M%S")
+        filename = os.path.join(output_folder, f"{timestamp}_results_chart.png")
+
+        x_values = []
+        y_values = []
+        for index, info in enumerate(results.values()):
+            x_values.append(index * RESULT_TIME_STEP_MINUTES)
+            y_values.append(get_chart_value(info))
+
+        if not x_values or np.all(np.isnan(y_values)):
+            return None
+
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.ticker import MultipleLocator
+
+        plt.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "Arial Unicode MS", "DejaVu Sans"]
+        plt.rcParams["axes.unicode_minus"] = False
+
+        fig_width = min(max(10, len(x_values) * 0.12), 36)
+        fig, ax = plt.subplots(figsize=(fig_width, 6), dpi=160)
+        marker = "o" if len(x_values) <= 200 else None
+        ax.plot(x_values, y_values, marker=marker, linewidth=1.4, markersize=3)
+        ax.set_title("识别结果趋势图")
+        ax.set_xlabel("时间(分钟)")
+        ax.set_ylabel("识别数值")
+
+        max_time = max(x_values) if x_values else RESULT_TIME_STEP_MINUTES
+        if max_time == 0:
+            max_time = RESULT_TIME_STEP_MINUTES
+        target_label_count = 14
+        major_step = max(
+            RESULT_TIME_STEP_MINUTES,
+            ((max_time // target_label_count + RESULT_TIME_STEP_MINUTES - 1) // RESULT_TIME_STEP_MINUTES)
+            * RESULT_TIME_STEP_MINUTES
+        )
+
+        ax.set_xlim(0, max_time)
+        ax.xaxis.set_major_locator(MultipleLocator(major_step))
+        ax.xaxis.set_minor_locator(MultipleLocator(RESULT_TIME_STEP_MINUTES))
+        ax.grid(True, which="major", linestyle="--", alpha=0.35)
+        ax.grid(True, which="minor", axis="x", linestyle=":", alpha=0.15)
+        fig.tight_layout()
+        fig.savefig(filename)
+        plt.close(fig)
+        return filename
+    except Exception as e:
+        print(f"保存趋势图失败: {str(e)}")
         return None
 
 
@@ -725,12 +797,20 @@ class OCRGUI:
                 if filled_count:
                     self.log_message(f"已补值 {filled_count} 张失败图片，Excel 中标记为“{OCR_STATUS_FILLED}”")
 
-                txt_filename = save_results_to_txt(results, output_folder)
+                result_timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+
+                txt_filename = save_results_to_txt(results, output_folder, result_timestamp)
                 self.log_message(f"已保存 TXT: {txt_filename}")
 
-                xls_filename = save_results_to_excel(results, output_folder)
+                xls_filename = save_results_to_excel(results, output_folder, result_timestamp)
                 if xls_filename:
                     self.log_message(f"已保存 Excel: {xls_filename}")
+
+                chart_filename = save_results_chart(results, output_folder, result_timestamp)
+                if chart_filename:
+                    self.log_message(f"已保存趋势图: {chart_filename}")
+                else:
+                    self.log_message("趋势图未生成：没有可绘制的有效数值")
 
                 self.log_message("所有结果保存完成！")
 
