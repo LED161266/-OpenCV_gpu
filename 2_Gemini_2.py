@@ -60,7 +60,7 @@ def load_config():
                 return json.load(f)
     except:
         pass
-    return {"last_folder": ""}
+    return {"last_folder": "", "output_folder": ""}
 
 
 def save_config(config):
@@ -116,11 +116,22 @@ def read_image_cv2(path):
         return None
 
 
-def save_results_to_txt(results):
+def get_output_folder(output_folder):
+    """未选择结果目录时，默认保存到程序当前运行目录。"""
+    output_folder = (output_folder or "").strip()
+    if not output_folder:
+        output_folder = os.getcwd()
+    if not os.path.exists(output_folder):
+        os.makedirs(output_folder)
+    return output_folder
+
+
+def save_results_to_txt(results, output_folder=None):
     """将识别结果保存到txt文件"""
     try:
+        output_folder = get_output_folder(output_folder)
         timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        filename = f"{timestamp}_results.txt"
+        filename = os.path.join(output_folder, f"{timestamp}_results.txt")
         with open(filename, 'w', encoding='utf-8', errors='ignore') as f:
             for image_file, info in results.items():
                 f.write(f"{image_file}:\n")
@@ -140,11 +151,12 @@ def save_results_to_txt(results):
         raise Exception(f"保存结果文件失败: {str(e)}")
 
 
-def save_results_to_excel(results):
+def save_results_to_excel(results, output_folder=None):
     """将识别结果保存为 Excel 文件"""
     try:
+        output_folder = get_output_folder(output_folder)
         timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        filename = f"{timestamp}_results.xlsx"
+        filename = os.path.join(output_folder, f"{timestamp}_results.xlsx")
         data = []
         for img_name, info in results.items():
             value = get_result_value(info)
@@ -565,6 +577,14 @@ class OCRGUI:
         ttk.Entry(folder_frame, textvariable=self.folder_path, width=50).pack(side="left", padx=5)
         ttk.Button(folder_frame, text="选择文件夹", command=self.select_folder).pack(side="left")
 
+        # 结果保存文件夹
+        output_frame = ttk.LabelFrame(self.root, text="选择结果保存文件夹", padding=10)
+        output_frame.pack(fill="x", padx=10, pady=5)
+
+        self.output_path = tk.StringVar(value=self.config.get("output_folder", ""))
+        ttk.Entry(output_frame, textvariable=self.output_path, width=50).pack(side="left", padx=5)
+        ttk.Button(output_frame, text="选择文件夹", command=self.select_output_folder).pack(side="left")
+
         # 控制按钮区域
         button_frame = ttk.Frame(self.root)
         button_frame.pack(pady=10)
@@ -602,6 +622,13 @@ class OCRGUI:
             self.folder_path.set(folder)
             self.log_message(f"已选择文件夹: {folder}")
 
+    def select_output_folder(self):
+        initial_dir = self.output_path.get() or self.folder_path.get() or os.getcwd()
+        folder = filedialog.askdirectory(initialdir=initial_dir)
+        if folder:
+            self.output_path.set(folder)
+            self.log_message(f"已选择结果保存文件夹: {folder}")
+
     def log_message(self, message):
         timestamp = datetime.now().strftime("%H:%M:%S")
         self.log_text.insert(tk.END, f"[{timestamp}] {message}\n")
@@ -614,6 +641,9 @@ class OCRGUI:
             return
         if not os.path.exists(self.folder_path.get()):
             self.log_message(f"文件夹不存在: {self.folder_path.get()}")
+            return
+        if self.output_path.get() and not os.path.exists(self.output_path.get()):
+            self.log_message(f"结果保存文件夹不存在: {self.output_path.get()}")
             return
 
         self.is_running = True
@@ -642,6 +672,8 @@ class OCRGUI:
                 return
 
             img_folder = self.folder_path.get()
+            output_folder = get_output_folder(self.output_path.get())
+            self.log_message(f"结果将保存到: {output_folder}")
             image_files = sorted([f for f in os.listdir(img_folder)
                                   if f.lower().endswith(('.jpg', '.jpeg', '.png', '.bmp'))])
 
@@ -693,10 +725,10 @@ class OCRGUI:
                 if filled_count:
                     self.log_message(f"已补值 {filled_count} 张失败图片，Excel 中标记为“{OCR_STATUS_FILLED}”")
 
-                txt_filename = save_results_to_txt(results)
+                txt_filename = save_results_to_txt(results, output_folder)
                 self.log_message(f"已保存 TXT: {txt_filename}")
 
-                xls_filename = save_results_to_excel(results)
+                xls_filename = save_results_to_excel(results, output_folder)
                 if xls_filename:
                     self.log_message(f"已保存 Excel: {xls_filename}")
 
@@ -712,6 +744,7 @@ class OCRGUI:
                     f"二次识别 {retry_count} 张，补值 {filled_count} 张，最终有效率 {success_rate:.1f}%")
 
                 self.config["last_folder"] = img_folder
+                self.config["output_folder"] = output_folder
                 save_config(self.config)
 
             self.progress_label.config(text="处理完成")
